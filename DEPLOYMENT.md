@@ -50,7 +50,7 @@ Monitor failed jobs and configure alerting for worker crashes and provider failu
 
 ## Scheduler
 
-The scheduler expires unpaid orders hourly and synchronizes active shipments every 30 minutes. Configure the server cron to invoke Laravel every minute:
+The scheduler expires unpaid orders hourly, automatically completes unconfirmed delivered orders daily at 02:30, and synchronizes active shipments every 30 minutes. Configure the server cron to invoke Laravel every minute:
 
 ```cron
 * * * * * cd /var/www/project/backend && php artisan schedule:run >> /dev/null 2>&1
