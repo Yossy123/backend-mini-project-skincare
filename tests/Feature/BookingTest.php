@@ -581,4 +581,208 @@ class BookingTest extends TestCase
         $patientRes->assertStatus(200)
             ->assertJsonPath('data.id', $patient->id);
     }
+
+    public function test_admin_reschedule_recalculates_time_and_prevents_double_booking(): void
+    {
+        $futureDate = Carbon::tomorrow()->addDays(1);
+        while (! in_array($futureDate->dayOfWeek, [1, 2, 3, 4, 5], true)) {
+            $futureDate->addDay();
+        }
+        $dateStr = $futureDate->format('Y-m-d');
+
+        $patient = Patient::create([
+            'name' => 'Reschedule Patient',
+            'phone' => '+628111222333',
+        ]);
+
+        $first = Appointment::create([
+            'booking_code' => 'LMR-BKG-RESCHED-001',
+            'patient_id' => $patient->id,
+            'doctor_id' => $this->doctor->id,
+            'service_id' => $this->service->id,
+            'appointment_date' => $dateStr,
+            'start_time' => '10:00:00',
+            'end_time' => '11:00:00',
+            'status' => 'confirmed',
+        ]);
+
+        $second = Appointment::create([
+            'booking_code' => 'LMR-BKG-RESCHED-002',
+            'patient_id' => $patient->id,
+            'doctor_id' => $this->doctor->id,
+            'service_id' => $this->service->id,
+            'appointment_date' => $dateStr,
+            'start_time' => '13:00:00',
+            'end_time' => '14:00:00',
+            'status' => 'confirmed',
+        ]);
+
+        // Updating only start_time works without Carbon double-time crash
+        $this->actingAs($this->adminUser, 'sanctum')
+            ->patchJson("/api/admin/appointments/{$second->id}", [
+                'start_time' => '14:00',
+            ])
+            ->assertOk()
+            ->assertJsonPath('data.start_time', '14:00:00')
+            ->assertJsonPath('data.end_time', '15:00:00');
+
+        // Moving into an already booked slot is rejected
+        $this->actingAs($this->adminUser, 'sanctum')
+            ->patchJson("/api/admin/appointments/{$second->id}", [
+                'start_time' => '10:00',
+            ])
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['start_time']);
+
+        $this->assertSame('14:00:00', $second->fresh()->start_time);
+    }
+
+    public function test_toggling_doctor_inactive_revokes_tokens_and_blocks_doctor_portal(): void
+    {
+        $this->doctorUser->createToken('doctor-device');
+
+        $this->actingAs($this->adminUser, 'sanctum')
+            ->patchJson("/api/admin/doctors/{$this->doctor->id}/toggle")
+            ->assertOk()
+            ->assertJsonPath('data.status', 'inactive');
+
+        $this->assertFalse($this->doctorUser->fresh()->is_active);
+        $this->assertCount(0, $this->doctorUser->fresh()->tokens);
+
+        $this->actingAs($this->doctorUser->fresh(), 'sanctum')
+            ->getJson('/api/doctor/dashboard/overview')
+            ->assertStatus(403);
+    }
+
+    public function test_nullable_clinical_fields_can_be_cleared_by_admin_and_doctor(): void
+    {
+        $patient = Patient::create([
+            'name' => 'Clear Fields Patient',
+            'phone' => '+628111222444',
+            'allergies' => 'Alcohol',
+            'medical_history' => 'Atopic dermatitis',
+        ]);
+
+        $this->actingAs($this->adminUser, 'sanctum')
+            ->patchJson("/api/admin/patients/{$patient->id}", [
+                'allergies' => '',
+                'medical_history' => null,
+            ])
+            ->assertOk();
+
+        $this->assertNull($patient->fresh()->allergies);
+        $this->assertNull($patient->fresh()->medical_history);
+
+        $appt = Appointment::create([
+            'booking_code' => 'LMR-BKG-CLEAR-001',
+            'patient_id' => $patient->id,
+            'doctor_id' => $this->doctor->id,
+            'service_id' => $this->service->id,
+            'appointment_date' => Carbon::tomorrow()->format('Y-m-d'),
+            'start_time' => '11:00:00',
+            'end_time' => '12:00:00',
+            'status' => 'in_progress',
+            'diagnosis' => 'Initial diagnosis',
+            'prescription' => 'Initial prescription',
+        ]);
+
+        $this->actingAs($this->doctorUser, 'sanctum')
+            ->postJson("/api/doctor/appointments/{$appt->id}/notes", [
+                'diagnosis' => '',
+            ])
+            ->assertOk();
+
+        $this->assertNull($appt->fresh()->diagnosis);
+        $this->assertSame('Initial prescription', $appt->fresh()->prescription);
+    }
+
+    public function test_doctor_can_update_patient_skin_type_and_notes_and_search_patients_and_appointments(): void
+    {
+        $patient = Patient::create([
+            'name' => 'Alya Putri',
+            'phone' => '081299887766',
+            'email' => 'alya@example.com',
+        ]);
+
+        Appointment::create([
+            'booking_code' => 'LMR-BKG-SEARCH-001',
+            'patient_id' => $patient->id,
+            'doctor_id' => $this->doctor->id,
+            'service_id' => $this->service->id,
+            'appointment_date' => Carbon::tomorrow()->format('Y-m-d'),
+            'start_time' => '10:00:00',
+            'end_time' => '11:00:00',
+            'status' => 'confirmed',
+        ]);
+
+        $this->actingAs($this->doctorUser, 'sanctum')
+            ->patchJson("/api/doctor/patients/{$patient->id}/medical-record", [
+                'skin_type' => 'Oily-Sensitive',
+                'allergies' => 'Fragrance',
+                'medical_history' => 'Mild rosacea',
+                'notes' => 'Prefers gel moisturizer',
+            ])
+            ->assertOk()
+            ->assertJsonPath('data.skin_type', 'Oily-Sensitive')
+            ->assertJsonPath('data.notes', 'Prefers gel moisturizer');
+
+        $this->assertDatabaseHas('patients', [
+            'id' => $patient->id,
+            'skin_type' => 'Oily-Sensitive',
+            'notes' => 'Prefers gel moisturizer',
+        ]);
+
+        // Portable case-insensitive search works across doctor & admin endpoints (including SQLite)
+        $this->actingAs($this->doctorUser, 'sanctum')
+            ->getJson('/api/doctor/patients?search=alya')
+            ->assertOk()
+            ->assertJsonCount(1, 'data.data')
+            ->assertJsonPath('data.data.0.id', $patient->id);
+
+        $this->actingAs($this->doctorUser, 'sanctum')
+            ->getJson('/api/doctor/appointments?search=search-001')
+            ->assertOk()
+            ->assertJsonCount(1, 'data.data');
+
+        $this->actingAs($this->adminUser, 'sanctum')
+            ->getJson('/api/admin/patients?search=ALYA')
+            ->assertOk()
+            ->assertJsonCount(1, 'data.data');
+
+        $this->actingAs($this->adminUser, 'sanctum')
+            ->getJson('/api/admin/appointments?search=alya')
+            ->assertOk()
+            ->assertJsonCount(1, 'data.data');
+    }
+
+    public function test_deleting_an_appointment_removes_its_private_clinical_photo_from_storage(): void
+    {
+        Storage::fake(Appointment::PHOTO_DISK);
+        $photoPath = Appointment::PHOTO_DIRECTORY.'/delete-test-photo.jpg';
+        Storage::disk(Appointment::PHOTO_DISK)->put($photoPath, 'fake-image-bytes');
+
+        $patient = Patient::create([
+            'name' => 'Photo Delete Patient',
+            'phone' => '081277665544',
+        ]);
+
+        $appt = Appointment::create([
+            'booking_code' => 'LMR-BKG-DELPHOTO-001',
+            'patient_id' => $patient->id,
+            'doctor_id' => $this->doctor->id,
+            'service_id' => $this->service->id,
+            'appointment_date' => Carbon::tomorrow()->format('Y-m-d'),
+            'start_time' => '12:00:00',
+            'end_time' => '13:00:00',
+            'photo_url' => $photoPath,
+            'status' => 'cancelled',
+        ]);
+
+        $this->actingAs($this->adminUser, 'sanctum')
+            ->deleteJson("/api/admin/appointments/{$appt->id}")
+            ->assertOk();
+
+        Storage::disk(Appointment::PHOTO_DISK)->assertMissing($photoPath);
+        $this->assertDatabaseMissing('appointments', ['id' => $appt->id]);
+    }
 }

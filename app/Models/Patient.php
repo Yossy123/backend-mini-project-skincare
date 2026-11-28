@@ -19,8 +19,10 @@ class Patient extends Model
         'date_of_birth',
         'gender',
         'address',
+        'skin_type',
         'allergies',
         'medical_history',
+        'notes',
         'emergency_contact',
         'status',
     ];

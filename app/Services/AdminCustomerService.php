@@ -49,11 +49,11 @@ class AdminCustomerService
 
         // Search by name, email, or phone
         if (! empty($filters['search'])) {
-            $search = trim((string) $filters['search']);
-            $query->where(function ($q) use ($search) {
-                $q->where('users.name', 'ilike', "%{$search}%")
-                    ->orWhere('users.email', 'ilike', "%{$search}%")
-                    ->orWhere('users.phone', 'ilike', "%{$search}%");
+            $needle = '%'.mb_strtolower(trim((string) $filters['search'])).'%';
+            $query->where(function ($q) use ($needle) {
+                $q->whereRaw('LOWER(users.name) LIKE ?', [$needle])
+                    ->orWhereRaw('LOWER(users.email) LIKE ?', [$needle])
+                    ->orWhereRaw('LOWER(users.phone) LIKE ?', [$needle]);
             });
         }
 

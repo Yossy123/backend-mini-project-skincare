@@ -8,6 +8,7 @@ use App\Models\Doctor;
 use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 
 class AdminDoctorController extends Controller
@@ -36,7 +37,7 @@ class AdminDoctorController extends Controller
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'email' => 'required|email|unique:users,email',
-            'password' => 'required|string|min:6',
+            'password' => 'required|string|min:8',
             'title' => 'nullable|string|max:255',
             'specialization' => 'required|string|max:255',
             'license_number' => 'nullable|string|max:100',
@@ -51,32 +52,34 @@ class AdminDoctorController extends Controller
             'skills' => 'nullable|array',
         ]);
 
-        $user = User::create([
-            'name' => $validated['name'],
-            'email' => $validated['email'],
-            'password' => Hash::make($validated['password']),
-            'role' => 'doctor',
-            'phone' => $validated['phone'] ?? null,
-            'is_active' => true,
-        ]);
+        $doctor = DB::transaction(function () use ($validated): Doctor {
+            $user = User::create([
+                'name' => $validated['name'],
+                'email' => $validated['email'],
+                'password' => Hash::make($validated['password']),
+                'role' => 'doctor',
+                'phone' => $validated['phone'] ?? null,
+                'is_active' => true,
+            ]);
 
-        $doctor = Doctor::create([
-            'user_id' => $user->id,
-            'name' => $validated['name'],
-            'title' => $validated['title'] ?? 'Dermatologist & Specialist',
-            'specialization' => $validated['specialization'],
-            'license_number' => $validated['license_number'] ?? null,
-            'phone' => $validated['phone'] ?? null,
-            'experience' => $validated['experience'] ?? '5+ Tahun',
-            'bio' => $validated['bio'] ?? null,
-            'schedule_days' => $validated['schedule_days'] ?? 'Senin – Jumat',
-            'available_days' => $validated['available_days'] ?? [1, 2, 3, 4, 5],
-            'work_start_time' => $validated['work_start_time'] ?? '09:00:00',
-            'work_end_time' => $validated['work_end_time'] ?? '17:00:00',
-            'avatar_color' => $validated['avatar_color'] ?? 'from-rose-500 to-pink-500',
-            'skills' => $validated['skills'] ?? ['Clinical Dermatology'],
-            'status' => 'active',
-        ]);
+            return Doctor::create([
+                'user_id' => $user->id,
+                'name' => $validated['name'],
+                'title' => $validated['title'] ?? 'Dermatologist & Specialist',
+                'specialization' => $validated['specialization'],
+                'license_number' => $validated['license_number'] ?? null,
+                'phone' => $validated['phone'] ?? null,
+                'experience' => $validated['experience'] ?? '5+ Tahun',
+                'bio' => $validated['bio'] ?? null,
+                'schedule_days' => $validated['schedule_days'] ?? 'Senin – Jumat',
+                'available_days' => $validated['available_days'] ?? [1, 2, 3, 4, 5],
+                'work_start_time' => $validated['work_start_time'] ?? '09:00:00',
+                'work_end_time' => $validated['work_end_time'] ?? '17:00:00',
+                'avatar_color' => $validated['avatar_color'] ?? 'from-rose-500 to-pink-500',
+                'skills' => $validated['skills'] ?? ['Clinical Dermatology'],
+                'status' => 'active',
+            ]);
+        });
 
         return response()->json([
             'success' => true,
@@ -109,12 +112,38 @@ class AdminDoctorController extends Controller
             'skills' => 'nullable|array',
         ]);
 
-        $doctor->update(array_filter($validated, fn ($val) => ! is_null($val)));
+        DB::transaction(function () use ($doctor, $validated): void {
+            $updates = [];
+            foreach (['name', 'specialization', 'work_start_time', 'work_end_time', 'status', 'available_days', 'skills'] as $nonNullable) {
+                if (isset($validated[$nonNullable])) {
+                    $updates[$nonNullable] = $validated[$nonNullable];
+                }
+            }
+            foreach (['title', 'license_number', 'phone', 'experience', 'bio', 'schedule_days', 'avatar_color'] as $nullable) {
+                if (array_key_exists($nullable, $validated)) {
+                    $updates[$nullable] = $validated[$nullable];
+                }
+            }
 
-        if ($doctor->user && ! empty($validated['name'])) {
-            $doctor->user->name = $validated['name'];
-            $doctor->user->save();
-        }
+            $doctor->update($updates);
+
+            if ($doctor->user) {
+                if (! empty($validated['name'])) {
+                    $doctor->user->name = $validated['name'];
+                }
+                if (array_key_exists('phone', $validated)) {
+                    $doctor->user->phone = $validated['phone'];
+                }
+                if (isset($validated['status'])) {
+                    $isActive = $validated['status'] === 'active';
+                    $doctor->user->is_active = $isActive;
+                    if (! $isActive) {
+                        $doctor->user->tokens()->delete();
+                    }
+                }
+                $doctor->user->save();
+            }
+        });
 
         return response()->json([
             'success' => true,
@@ -151,14 +180,27 @@ class AdminDoctorController extends Controller
      */
     public function toggle(int $id): JsonResponse
     {
-        $doctor = Doctor::findOrFail($id);
-        $doctor->status = ($doctor->status === 'active') ? 'inactive' : 'active';
-        $doctor->save();
+        $doctor = Doctor::with('user')->findOrFail($id);
+
+        DB::transaction(function () use ($doctor): void {
+            $doctor->status = ($doctor->status === 'active') ? 'inactive' : 'active';
+            $doctor->save();
+
+            if ($doctor->user) {
+                $isActive = $doctor->status === 'active';
+                $doctor->user->is_active = $isActive;
+                $doctor->user->save();
+
+                if (! $isActive) {
+                    $doctor->user->tokens()->delete();
+                }
+            }
+        });
 
         return response()->json([
             'success' => true,
             'message' => 'Status dokter berhasil diubah menjadi '.$doctor->status,
-            'data' => $doctor,
+            'data' => $doctor->fresh('user'),
         ]);
     }
 }

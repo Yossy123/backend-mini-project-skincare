@@ -111,12 +111,36 @@ class InstantCourierReadinessTest extends TestCase
 
     public function test_an_empty_origin_coordinate_in_the_env_file_is_missing_not_zero(): void
     {
-        $_ENV['BITESHIP_ORIGIN_LATITUDE'] = $_ENV['BITESHIP_ORIGIN_LONGITUDE'] = '';
+        $keys = ['BITESHIP_ORIGIN_LATITUDE', 'BITESHIP_ORIGIN_LONGITUDE'];
+        $previousEnv = [];
+        $previousServer = [];
+
+        foreach ($keys as $key) {
+            $previousEnv[$key] = $_ENV[$key] ?? null;
+            $previousServer[$key] = $_SERVER[$key] ?? null;
+            $_ENV[$key] = '';
+            $_SERVER[$key] = '';
+            putenv("{$key}=");
+        }
 
         try {
             $services = require config_path('services.php');
         } finally {
-            unset($_ENV['BITESHIP_ORIGIN_LATITUDE'], $_ENV['BITESHIP_ORIGIN_LONGITUDE']);
+            foreach ($keys as $key) {
+                if ($previousEnv[$key] === null) {
+                    unset($_ENV[$key]);
+                } else {
+                    $_ENV[$key] = $previousEnv[$key];
+                }
+
+                if ($previousServer[$key] === null) {
+                    unset($_SERVER[$key]);
+                    putenv($key);
+                } else {
+                    $_SERVER[$key] = $previousServer[$key];
+                    putenv("{$key}={$previousServer[$key]}");
+                }
+            }
         }
 
         $this->assertNull($services['biteship']['origin_latitude']);

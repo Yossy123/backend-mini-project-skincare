@@ -17,11 +17,11 @@ class AdminPatientController extends Controller
         $query = Patient::withCount('appointments');
 
         if ($request->filled('search')) {
-            $search = $request->search;
-            $query->where(function ($q) use ($search) {
-                $q->where('name', 'ILIKE', "%{$search}%")
-                    ->orWhere('phone', 'ILIKE', "%{$search}%")
-                    ->orWhere('email', 'ILIKE', "%{$search}%");
+            $needle = '%'.mb_strtolower(trim((string) $request->search)).'%';
+            $query->where(function ($q) use ($needle) {
+                $q->whereRaw('LOWER(name) LIKE ?', [$needle])
+                    ->orWhereRaw('LOWER(phone) LIKE ?', [$needle])
+                    ->orWhereRaw('LOWER(email) LIKE ?', [$needle]);
             });
         }
 
@@ -70,13 +70,27 @@ class AdminPatientController extends Controller
             'date_of_birth' => 'nullable|date',
             'gender' => 'nullable|string|in:male,female,other',
             'address' => 'nullable|string',
+            'skin_type' => 'nullable|string|max:100',
             'allergies' => 'nullable|string',
             'medical_history' => 'nullable|string',
+            'notes' => 'nullable|string',
             'emergency_contact' => 'nullable|string',
             'status' => 'nullable|string|in:active,inactive',
         ]);
 
-        $patient->update(array_filter($validated, fn ($val) => ! is_null($val)));
+        $updates = [];
+        foreach (['name', 'phone', 'status'] as $requiredIfPresent) {
+            if (isset($validated[$requiredIfPresent])) {
+                $updates[$requiredIfPresent] = $validated[$requiredIfPresent];
+            }
+        }
+        foreach (['email', 'date_of_birth', 'gender', 'address', 'skin_type', 'allergies', 'medical_history', 'notes', 'emergency_contact'] as $nullableField) {
+            if (array_key_exists($nullableField, $validated)) {
+                $updates[$nullableField] = $validated[$nullableField];
+            }
+        }
+
+        $patient->update($updates);
 
         return response()->json([
             'success' => true,

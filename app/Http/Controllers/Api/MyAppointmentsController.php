@@ -21,8 +21,10 @@ class MyAppointmentsController extends Controller
 
         $patientIds = Patient::where('user_id', $user->id)->pluck('id');
 
-        $appointments = Appointment::whereIn('patient_id', $patientIds)
-            ->orWhere('created_by', $user->id)
+        $appointments = Appointment::where(function ($q) use ($patientIds, $user) {
+            $q->whereIn('patient_id', $patientIds)
+                ->orWhere('created_by', $user->id);
+        })
             ->with(['doctor', 'service', 'patient'])
             ->orderByDesc('appointment_date')
             ->orderByDesc('start_time')

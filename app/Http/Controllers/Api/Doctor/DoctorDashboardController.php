@@ -36,6 +36,10 @@ class DoctorDashboardController extends Controller
             abort(403, 'Akun ini tidak terhubung dengan profil dokter mana pun.');
         }
 
+        if (! $user->isAdmin() && ! $doctor->isActive()) {
+            abort(403, 'Profil dokter sedang dinonaktifkan. Silakan hubungi administrator klinik.');
+        }
+
         return $doctor;
     }
 
@@ -132,12 +136,15 @@ class DoctorDashboardController extends Controller
         }
 
         if ($request->filled('search')) {
-            $search = $request->search;
-            $query->where(function ($q) use ($search) {
-                $q->where('booking_code', 'ILIKE', "%{$search}%")
-                    ->orWhereHas('patient', function ($pq) use ($search) {
-                        $pq->where('name', 'ILIKE', "%{$search}%")
-                            ->orWhere('phone', 'ILIKE', "%{$search}%");
+            $needle = '%'.mb_strtolower(trim((string) $request->search)).'%';
+            $query->where(function ($q) use ($needle) {
+                $q->whereRaw('LOWER(booking_code) LIKE ?', [$needle])
+                    ->orWhereHas('patient', function ($pq) use ($needle) {
+                        $pq->whereRaw('LOWER(name) LIKE ?', [$needle])
+                            ->orWhereRaw('LOWER(phone) LIKE ?', [$needle]);
+                    })
+                    ->orWhereHas('service', function ($sq) use ($needle) {
+                        $sq->whereRaw('LOWER(name) LIKE ?', [$needle]);
                     });
             });
         }
@@ -230,10 +237,10 @@ class DoctorDashboardController extends Controller
             ->firstOrFail();
 
         $appointment->update([
-            'diagnosis' => $validated['diagnosis'] ?? $appointment->diagnosis,
-            'doctor_notes' => $validated['doctor_notes'] ?? $appointment->doctor_notes,
-            'treatment_plan' => $validated['treatment_plan'] ?? $appointment->treatment_plan,
-            'prescription' => $validated['prescription'] ?? $appointment->prescription,
+            'diagnosis' => array_key_exists('diagnosis', $validated) ? $validated['diagnosis'] : $appointment->diagnosis,
+            'doctor_notes' => array_key_exists('doctor_notes', $validated) ? $validated['doctor_notes'] : $appointment->doctor_notes,
+            'treatment_plan' => array_key_exists('treatment_plan', $validated) ? $validated['treatment_plan'] : $appointment->treatment_plan,
+            'prescription' => array_key_exists('prescription', $validated) ? $validated['prescription'] : $appointment->prescription,
         ]);
 
         if (! empty($validated['mark_completed'])) {
@@ -267,12 +274,20 @@ class DoctorDashboardController extends Controller
         }
 
         $validated = $request->validate([
+            'skin_type' => 'nullable|string|max:100',
             'allergies' => 'nullable|string',
             'medical_history' => 'nullable|string',
+            'notes' => 'nullable|string',
         ]);
 
         $patient = Patient::findOrFail($patientId);
-        $patient->update($validated);
+        $updates = [];
+        foreach (['skin_type', 'allergies', 'medical_history', 'notes'] as $field) {
+            if (array_key_exists($field, $validated)) {
+                $updates[$field] = $validated[$field];
+            }
+        }
+        $patient->update($updates);
 
         return response()->json([
             'success' => true,
@@ -292,11 +307,21 @@ class DoctorDashboardController extends Controller
             ->pluck('patient_id')
             ->unique();
 
-        $patients = Patient::whereIn('id', $patientIds)
+        $query = Patient::whereIn('id', $patientIds)
             ->withCount(['appointments' => function ($q) use ($doctor) {
                 $q->where('doctor_id', $doctor->id);
-            }])
-            ->orderBy('name')
+            }]);
+
+        if ($request->filled('search')) {
+            $needle = '%'.mb_strtolower(trim((string) $request->search)).'%';
+            $query->where(function ($q) use ($needle) {
+                $q->whereRaw('LOWER(name) LIKE ?', [$needle])
+                    ->orWhereRaw('LOWER(phone) LIKE ?', [$needle])
+                    ->orWhereRaw('LOWER(email) LIKE ?', [$needle]);
+            });
+        }
+
+        $patients = $query->orderBy('name')
             ->paginate($request->input('per_page', 15));
 
         return response()->json([

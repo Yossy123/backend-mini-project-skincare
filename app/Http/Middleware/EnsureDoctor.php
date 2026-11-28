@@ -12,7 +12,7 @@ class EnsureDoctor
     {
         $user = $request->user();
 
-        if (! $user || (! $user->isDoctor() && ! $user->isAdmin())) {
+        if (! $user || $user->is_active === false || (! $user->isDoctor() && ! $user->isAdmin())) {
             return response()->json([
                 'message' => 'Forbidden. Doctor access required.',
             ], 403);

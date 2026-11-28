@@ -6,11 +6,15 @@ use App\Enums\AppointmentStatus;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\AdminAppointmentStoreRequest;
 use App\Models\Appointment;
+use App\Models\Doctor;
 use App\Models\Service;
 use App\Services\Booking\BookingService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\ValidationException;
 
 class AdminAppointmentController extends Controller
 {
@@ -54,13 +58,13 @@ class AdminAppointmentController extends Controller
         }
 
         if ($request->filled('search')) {
-            $search = $request->search;
-            $query->where(function ($q) use ($search) {
-                $q->where('booking_code', 'ILIKE', "%{$search}%")
-                    ->orWhereHas('patient', function ($pq) use ($search) {
-                        $pq->where('name', 'ILIKE', "%{$search}%")
-                            ->orWhere('phone', 'ILIKE', "%{$search}%")
-                            ->orWhere('email', 'ILIKE', "%{$search}%");
+            $needle = '%'.mb_strtolower(trim((string) $request->search)).'%';
+            $query->where(function ($q) use ($needle) {
+                $q->whereRaw('LOWER(booking_code) LIKE ?', [$needle])
+                    ->orWhereHas('patient', function ($pq) use ($needle) {
+                        $pq->whereRaw('LOWER(name) LIKE ?', [$needle])
+                            ->orWhereRaw('LOWER(phone) LIKE ?', [$needle])
+                            ->orWhereRaw('LOWER(email) LIKE ?', [$needle]);
                     });
             });
         }
@@ -138,46 +142,87 @@ class AdminAppointmentController extends Controller
             'prescription' => 'nullable|string',
         ]);
 
-        if (! empty($validated['doctor_id'])) {
-            $appointment->doctor_id = $validated['doctor_id'];
-        }
+        DB::transaction(function () use ($appointment, $validated): void {
+            $scheduleChanged = ! empty($validated['doctor_id'])
+                || ! empty($validated['service_id'])
+                || ! empty($validated['appointment_date'])
+                || ! empty($validated['start_time']);
 
-        if (! empty($validated['service_id'])) {
-            $appointment->service_id = $validated['service_id'];
-        }
+            if ($scheduleChanged) {
+                $targetDoctorId = (int) ($validated['doctor_id'] ?? $appointment->doctor_id);
+                $targetServiceId = (int) ($validated['service_id'] ?? $appointment->service_id);
+                $currentDateStr = $appointment->appointment_date instanceof Carbon
+                    ? $appointment->appointment_date->format('Y-m-d')
+                    : Carbon::parse((string) $appointment->appointment_date)->format('Y-m-d');
+                $targetDateStr = $validated['appointment_date'] ?? $currentDateStr;
+                $targetStartInput = $validated['start_time'] ?? substr((string) $appointment->start_time, 0, 5);
 
-        if (! empty($validated['appointment_date'])) {
-            $appointment->appointment_date = $validated['appointment_date'];
-        }
+                $doctor = Doctor::where('id', $targetDoctorId)->lockForUpdate()->firstOrFail();
+                if (! $doctor->isActive()) {
+                    throw ValidationException::withMessages([
+                        'doctor_id' => ['Dokter yang dipilih sedang tidak aktif.'],
+                    ]);
+                }
 
-        if (! empty($validated['start_time'])) {
-            $service = Service::find($appointment->service_id);
-            $duration = $service ? $service->duration_minutes : 60;
+                $service = Service::findOrFail($targetServiceId);
+                $date = Carbon::parse($targetDateStr);
 
-            $startTime = Carbon::parse($appointment->appointment_date.' '.$validated['start_time'].':00');
-            $endTime = $startTime->copy()->addMinutes($duration);
+                if (! $this->bookingService->doctorWorksOn($doctor, $date)) {
+                    throw ValidationException::withMessages([
+                        'appointment_date' => ['Dokter tidak berpraktik pada hari '.$date->locale('id')->isoFormat('dddd')],
+                    ]);
+                }
 
-            $appointment->start_time = $startTime->format('H:i:s');
-            $appointment->end_time = $endTime->format('H:i:s');
-        }
+                $startTime = Carbon::parse($targetDateStr.' '.$targetStartInput.':00');
+                $endTime = $startTime->copy()->addMinutes($service->duration_minutes ?? 60);
 
-        if (isset($validated['consultation_mode'])) {
-            $appointment->consultation_mode = $validated['consultation_mode'];
-        }
-        if (isset($validated['doctor_notes'])) {
-            $appointment->doctor_notes = $validated['doctor_notes'];
-        }
-        if (isset($validated['diagnosis'])) {
-            $appointment->diagnosis = $validated['diagnosis'];
-        }
-        if (isset($validated['treatment_plan'])) {
-            $appointment->treatment_plan = $validated['treatment_plan'];
-        }
-        if (isset($validated['prescription'])) {
-            $appointment->prescription = $validated['prescription'];
-        }
+                $workStart = Carbon::parse($targetDateStr.' '.($doctor->work_start_time ?? '09:00:00'));
+                $workEnd = Carbon::parse($targetDateStr.' '.($doctor->work_end_time ?? '17:00:00'));
 
-        $appointment->save();
+                if ($startTime->lt($workStart) || $endTime->gt($workEnd)) {
+                    throw ValidationException::withMessages([
+                        'start_time' => ['Jam yang dipilih berada di luar jam operasional praktik dokter ('.$doctor->work_start_time.' - '.$doctor->work_end_time.').'],
+                    ]);
+                }
+
+                $startTimeStr = $startTime->format('H:i:s');
+                $endTimeStr = $endTime->format('H:i:s');
+
+                if (! in_array($appointment->status, AppointmentStatus::releasedValues(), true)) {
+                    $collision = Appointment::where('doctor_id', $doctor->id)
+                        ->where('id', '!=', $appointment->id)
+                        ->whereDate('appointment_date', $targetDateStr)
+                        ->whereNotIn('status', AppointmentStatus::releasedValues())
+                        ->where('start_time', '<', $endTimeStr)
+                        ->where('end_time', '>', $startTimeStr)
+                        ->lockForUpdate()
+                        ->exists();
+
+                    if ($collision) {
+                        throw ValidationException::withMessages([
+                            'start_time' => ['Slot jadwal jam ini sudah diambil oleh pasien lain. Silakan pilih jam atau dokter lain.'],
+                        ]);
+                    }
+                }
+
+                $appointment->doctor_id = $doctor->id;
+                $appointment->service_id = $service->id;
+                $appointment->appointment_date = $targetDateStr;
+                $appointment->start_time = $startTimeStr;
+                $appointment->end_time = $endTimeStr;
+            }
+
+            if (isset($validated['consultation_mode'])) {
+                $appointment->consultation_mode = $validated['consultation_mode'];
+            }
+            foreach (['doctor_notes', 'diagnosis', 'treatment_plan', 'prescription'] as $clinicalField) {
+                if (array_key_exists($clinicalField, $validated)) {
+                    $appointment->{$clinicalField} = $validated[$clinicalField];
+                }
+            }
+
+            $appointment->save();
+        });
 
         return response()->json([
             'success' => true,
@@ -192,6 +237,12 @@ class AdminAppointmentController extends Controller
     public function destroy(int $id): JsonResponse
     {
         $appointment = Appointment::findOrFail($id);
+        $rawPhoto = $appointment->getRawOriginal('photo_url');
+
+        if (is_string($rawPhoto) && str_starts_with($rawPhoto, Appointment::PHOTO_DIRECTORY.'/')) {
+            Storage::disk(Appointment::PHOTO_DISK)->delete($rawPhoto);
+        }
+
         $appointment->delete();
 
         return response()->json([
